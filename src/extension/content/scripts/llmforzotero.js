@@ -38,7 +38,7 @@
   var version2, config;
   var init_package = __esm({
     "package.json"() {
-      version2 = "3.9.9.1";
+      version2 = "3.9.9.2";
       config = {
         addonName: "llm-for-zotero",
         addonID: "zotero-llm@github.com.yilewang",
@@ -50,6 +50,31 @@
   });
 
   // src/modules/contextPanel/paperBatchRuntime.ts
+  function matchBatchPrompt(choices, text6, selectedId) {
+    const normalize4 = (s) => s.replace(/\r\n?/g, "\n").trim();
+    const current = normalize4(text6);
+    if (!current) return;
+    const selected = choices.find((s) => s.id === selectedId);
+    return selected && normalize4(selected.prompt) === current ? selected : choices.find((s) => normalize4(s.prompt) === current);
+  }
+  function describePaperBatch(jobs, batch) {
+    const count2 = (...states) => jobs.filter((j2) => states.includes(j2.state)).length;
+    const queued = count2("queued");
+    const phase = batch?.running ? batch.stopped ? "\u6B63\u5728\u505C\u6B62" : batch.paused ? "\u672C\u7BC7\u7ED3\u675F\u540E\u6682\u505C" : "\u6B63\u5728\u6267\u884C" : jobs.length && !queued ? "\u672C\u8F6E\u5DF2\u7ED3\u675F" : queued && batch?.paused && !batch.stopped ? "\u5DF2\u6682\u505C" : "\u961F\u5217\u5C31\u7EEA";
+    const summary = [
+      phase,
+      `\u5DF2\u5B8C\u6210 ${count2("completed")}/${jobs.length}`,
+      `\u7B49\u5F85 ${queued}`
+    ];
+    for (const [label, n] of [
+      ["\u5904\u7406\u4E2D", count2("running")],
+      ["\u5931\u8D25\u6216\u672A\u5B8C\u6210", count2("failed", "blocked")],
+      ["\u5DF2\u505C\u6B62", count2("cancelled")],
+      ["\u4E2D\u65AD\u5F85\u786E\u8BA4", count2("interrupted")]
+    ])
+      if (n) summary.push(`${label} ${n}`);
+    return summary.join(" \xB7 ");
+  }
   function createRetryablePersistence(save2) {
     let saved = false, pending3;
     return (...args) => {
@@ -210589,14 +210614,27 @@ ${chunk.slice(0, remaining).trim()}...`;
     visibleInlineText.add(dedupeKey);
     items.push({ type: "inline_text", text: text6 });
   }
-  function getFinalTraceText(events) {
+  function getFinalTraceEvent(events) {
     for (let index = events.length - 1; index >= 0; index -= 1) {
       const entry = events[index];
       if (entry?.payload.type === "final") {
-        return sanitizeText(entry.payload.text || "").trim();
+        return { entry, text: sanitizeText(entry.payload.text || "").trim() };
       }
     }
-    return "";
+  }
+  function findCodexAnswerEcho(events, final, message) {
+    if (!final?.text || !message?.text || message.streaming || message.interrupted || message.completionStatus && message.completionStatus !== "complete" || message.agentRunId && message.agentRunId !== final.entry.runId)
+      return;
+    const normalize4 = (text6) => text6.replace(/\r\n?/g, "\n").trim();
+    const answer = normalize4(final.text);
+    if (normalize4(message.text) !== answer) return;
+    for (let i = events.lastIndexOf(final.entry) - 1; i >= 0; i--) {
+      const event = events[i];
+      const payload = event.payload;
+      if (event.runId !== final.entry.runId || payload.type !== "codex_progress" || payload.itemId === "codex-plan-checklist")
+        continue;
+      return normalize4(payload.text) === answer ? event : void 0;
+    }
   }
   function shouldSuppressInlineFinalAnswer(item, finalText) {
     if (item.type !== "inline_text") return false;
@@ -211340,6 +211378,8 @@ ${chunk.slice(0, remaining).trim()}...`;
       detailKey: "request"
     });
     const stageGrouper = createTraceStageGrouper(items);
+    const final = getFinalTraceEvent(compactedEvents);
+    const echo = findCodexAnswerEcho(compactedEvents, final, assistantMessage);
     for (let index = 0; index < compactedEvents.length; index += 1) {
       const entry = compactedEvents[index];
       if (entry.payload.type === "agent_stage") {
@@ -211348,6 +211388,10 @@ ${chunk.slice(0, remaining).trim()}...`;
       }
       const itemCountBeforeEvent = items.length;
       const handled = appendCodexAgentTraceEvent(adapterContext, entry) || appendLegacyAgentTraceEvent(adapterContext, entry) || appendSharedAgentTraceEvent(adapterContext, entry);
+      if (entry === echo) {
+        const item = items[itemCountBeforeEvent];
+        if (item?.type === "message") item.finalAnswerEcho = true;
+      }
       if (handled && !NON_INTERLEAVING_TRACE_EVENT_TYPES.has(entry.payload.type) && items.length > itemCountBeforeEvent) {
         markLatestInlineTextAsIntermediate(adapterContext, itemCountBeforeEvent);
       }
@@ -211363,7 +211407,7 @@ ${chunk.slice(0, remaining).trim()}...`;
       )
     );
     if (actionSummary) items.push({ type: "card_list", cards: [actionSummary] });
-    const finalText = getFinalTraceText(compactedEvents);
+    const finalText = final?.text || "";
     const isInterleaved = items.some(
       (item) => item.type === "inline_text" && adapterContext.intermediateInlineTextItems.has(item)
     );
@@ -212128,6 +212172,11 @@ Digest: ${snapshot2.digest}`;
     reload2();
     return root;
   }
+  function reconcileCodexAnswerEcho(trace, answer) {
+    if (!trace || !answer || answer.hidden) return;
+    const echo = trace.querySelector(".llm-agent-final-answer-echo");
+    if (echo && answer.textContent?.trim()) echo.remove();
+  }
   function disposeAgentTrace(root) {
     const view = traceViews.get(root);
     if (!view) return;
@@ -212332,6 +212381,8 @@ Digest: ${snapshot2.digest}`;
         if (itemEntry.type === "message") {
           const messageEl = doc.createElement("div");
           messageEl.className = `llm-agent-process-message llm-agent-process-message-${itemEntry.tone}`;
+          if (itemEntry.finalAnswerEcho)
+            messageEl.classList.add("llm-agent-final-answer-echo");
           if (itemEntry.markdown) {
             messageEl.classList.add("llm-agent-process-message-markdown");
             const markdownText = buildAgentTraceMarkdownForRender(
@@ -226262,6 +226313,7 @@ ${snapshot2.text}
         }
       }
       if (view.answer) view.answer.hidden = interleaved;
+      if (!message.streaming) reconcileCodexAnswerEcho(view.trace, view.answer);
     }
     if (hasAgentTrace) syncFloatingPlanProgress(box, getConversationKey(item));
     scheduleChatScrollReconciliation(getConversationKey(item), box);
@@ -227205,6 +227257,7 @@ ${selectedText}` : selectedText;
             }
           decorateWebSourceIndicators(answerHost, doc, webSourceAnchors);
         }
+        if (!msg.streaming) reconcileCodexAnswerEcho(agentTraceEl, answerHost);
         const bubbleHeaderNodes = [];
         if (hasModelName && !msg.compactMarker && !agentTraceReplacesAssistantTurn) {
           const modelHeader = doc.createElement("div");
@@ -260791,23 +260844,30 @@ Fetching messages\u2026`,
     title.style.cssText = "margin:0 0 8px;cursor:move;touch-action:none;font-size:18px;user-select:none";
     const help = make(
       "p",
-      "1. \u6DFB\u52A0\u8BBA\u6587 \u2192 2. \u9009\u62E9\u6A21\u578B\u3001\u63A8\u7406\u529B\u5EA6\u548C\u63D0\u793A\u8BCD \u2192 3. \u5F00\u59CB\u5904\u7406\u3002\u5355\u7BC7\u5931\u8D25\u4F1A\u4FDD\u7559\u9519\u8BEF\u5E76\u7EE7\u7EED\u4E0B\u4E00\u7BC7\uFF0C\u4E0D\u81EA\u52A8\u91CD\u8BD5\u3002\u53EF\u968F\u65F6\u8FFD\u52A0\u8BBA\u6587\uFF1B\u53F3\u4E0B\u89D2\u62D6\u52A8\u7F29\u653E\u3002\u6682\u505C\u540E\u66F4\u6539\u6A21\u578B\u5C06\u7528\u4E8E\u4E0B\u4E00\u7BC7\u3002"
+      "\u53EF\u968F\u65F6\u8FFD\u52A0\u6587\u732E\uFF0C\u5355\u7BC7\u5931\u8D25\u540E\u7EE7\u7EED\u4E0B\u4E00\u7BC7\u3002\u6682\u505C\u540E\u53EF\u66F4\u6362\u6A21\u578B\u3002\u62D6\u52A8\u53F3\u4E0B\u89D2\u7F29\u653E\u3002"
     );
+    help.style.margin = "4px 0 8px";
     const addSelected = make("button", "\u6DFB\u52A0\u6587\u5E93\u9009\u4E2D\u9879");
     const dropZone = make(
       "div",
-      "\u628A Zotero \u6587\u732E\u6761\u76EE\u62D6\u5230\u8FD9\u91CC\uFF0C\u6216\u5728\u6587\u732E\u5217\u8868\u4E2D\u591A\u9009\u540E\u70B9\u51FB\u201C\u6DFB\u52A0\u6587\u5E93\u9009\u4E2D\u9879\u201D\u3002\u672C\u5730 PDF \u8BF7\u5148\u5BFC\u5165 Zotero\u3002"
+      "\u62D6\u5165 Zotero \u6761\u76EE\uFF0C\u6216\u5728\u6587\u5E93\u591A\u9009\u540E\u70B9\u201C\u6DFB\u52A0\u6587\u5E93\u9009\u4E2D\u9879\u201D\u3002\u672C\u5730 PDF \u8BF7\u5148\u5BFC\u5165\u3002"
     );
-    dropZone.style.cssText = "border:1px dashed #7a8ba0;border-radius:8px;padding:12px;margin:8px 0;background:#7187a010";
+    dropZone.style.cssText = "border:1px dashed #7a8ba0;border-radius:8px;padding:8px;margin:6px 0;background:#7187a010";
     const notice = make("p");
+    notice.style.cssText = "margin:6px 0;overflow-wrap:anywhere";
     notice.setAttribute("role", "status");
     notice.setAttribute("aria-live", "polite");
     const presets = make("select");
-    presets.append(make("option", "\u9009\u62E9\u5DF2\u4FDD\u5B58\u7684\u63D0\u793A\u8BCD\uFF0C\u6216\u5728\u4E0B\u65B9\u8F93\u5165\u6B63\u6587"));
+    const placeholder = make("option", "\u9009\u62E9\u63D0\u793A\u8BCD\u6A21\u677F\uFF0C\u6216\u5728\u4E0B\u65B9\u8F93\u5165\u6B63\u6587");
+    placeholder.value = "";
+    placeholder.disabled = true;
+    presets.append(placeholder);
+    presets.style.maxWidth = "100%";
     let shortcuts = [], refreshGeneration = 0, refreshScheduled = false;
     const prompt = make("textarea");
-    prompt.rows = 7;
-    prompt.style.cssText = "display:block;width:98%;margin:10px 0";
+    prompt.rows = 4;
+    prompt.style.cssText = "display:block;width:100%;box-sizing:border-box;resize:vertical;margin:6px 0";
+    prompt.setAttribute("aria-label", "\u6279\u91CF\u63D0\u793A\u8BCD\u6B63\u6587");
     presets.setAttribute("aria-label", "\u63D0\u793A\u8BCD\u6A21\u677F");
     const settings = make("div");
     const modelSelect = make("select"), reasoningSelect = make("select"), reloadModels = make("button", "\u5237\u65B0\u6A21\u578B");
@@ -260889,6 +260949,11 @@ Fetching messages\u2026`,
       void refreshModels();
     });
     let initialChoices = true;
+    const syncPreset = () => {
+      const match = matchBatchPrompt(shortcuts, prompt.value, presets.value);
+      placeholder.textContent = prompt.value.trim() ? "\u81EA\u5B9A\u4E49\u63D0\u793A\u8BCD" : "\u9009\u62E9\u63D0\u793A\u8BCD\u6A21\u677F\uFF0C\u6216\u5728\u4E0B\u65B9\u8F93\u5165\u6B63\u6587";
+      presets.value = match?.id || "";
+    };
     const refreshPrompts = async () => {
       const generation = ++refreshGeneration;
       try {
@@ -260896,10 +260961,8 @@ Fetching messages\u2026`,
         if (!panel.isConnected || generation !== refreshGeneration) return;
         const selectedId = presets.value;
         const previous = shortcuts.find((s) => s.id === selectedId);
-        const untouched = Boolean(previous && prompt.value === previous.prompt);
+        const untouched = previous && matchBatchPrompt([previous], prompt.value, selectedId);
         shortcuts = choices;
-        const placeholder = make("option", "\u9009\u62E9\u63D0\u793A\u8BCD\u6A21\u677F\uFF0C\u6216\u5728\u4E0B\u65B9\u8F93\u5165\u6B63\u6587");
-        placeholder.value = "";
         presets.replaceChildren(placeholder);
         for (const shortcut of choices) {
           const option2 = make("option", shortcut.label);
@@ -260920,13 +260983,15 @@ Fetching messages\u2026`,
           }
         }
         initialChoices = false;
+        syncPreset();
+        persistChanged();
       } catch (error) {
         if (panel.isConnected)
           notice.textContent = "\u63D0\u793A\u8BCD\u5217\u8868\u52A0\u8F7D\u5931\u8D25\uFF0C\u8BF7\u91CD\u65B0\u6253\u5F00\u961F\u5217\u3002";
       }
     };
     const schedulePromptRefresh = () => {
-      if (refreshScheduled) return;
+      if (loadingQueue || refreshScheduled) return;
       refreshScheduled = true;
       void Promise.resolve().then(() => {
         refreshScheduled = false;
@@ -260948,6 +261013,10 @@ Fetching messages\u2026`,
         persistChanged();
       }
     });
+    prompt.addEventListener("input", () => {
+      initialChoices = false;
+      syncPreset();
+    });
     prompt.addEventListener("change", () => persistChanged());
     const start = make("button", "\u5F00\u59CB / \u7EE7\u7EED"), pause = make("button", "\u672C\u7BC7\u5B8C\u6210\u540E\u6682\u505C"), stop = make("button", "\u505C\u6B62\u5F53\u524D\u53CA\u540E\u7EED"), close2 = make("button", "\u5173\u95ED"), collapse = make("button", "\u6536\u8D77");
     const resetQueue = make("button", "\u65B0\u5EFA\u961F\u5217");
@@ -260956,6 +261025,7 @@ Fetching messages\u2026`,
     status.setAttribute("aria-live", "polite");
     worker.hidden = true;
     const jobs = [];
+    const jobLabels = /* @__PURE__ */ new Map();
     let batch, currentKey, submittedPrompt, submittedProfile, currentCancelled = false;
     let loadingQueue = true, starting = false, storageError = "", loadError = "", store2;
     const snapshot2 = () => ({
@@ -260991,17 +261061,16 @@ Fetching messages\u2026`,
       cancelled: "\u5DF2\u505C\u6B62",
       interrupted: "\u4E2D\u65AD\u5F85\u786E\u8BA4"
     };
+    const jobLabel = (job) => labels[job.state] + " \u2014 " + job.title + (job.detail ? "\uFF1A" + job.detail : "") + (job.model ? " [" + job.model + " / " + job.effort + "]" : "");
     const render4 = () => {
       list.replaceChildren();
+      jobLabels.clear();
       for (const job of jobs) {
         const row2 = make("li");
         row2.style.cssText = "margin:8px 0;overflow-wrap:anywhere";
-        row2.append(
-          make(
-            "span",
-            (labels[job.state] || job.state) + " \u2014 " + job.title + (job.detail ? "\uFF1A" + job.detail : "") + (job.model ? " [" + job.model + " / " + job.effort + "]" : "")
-          )
-        );
+        const label = make("span", jobLabel(job));
+        jobLabels.set(job, label);
+        row2.append(label);
         if (job.state === "queued") {
           const remove = make("button", "\u79FB\u51FA\u961F\u5217");
           remove.addEventListener("click", () => {
@@ -261019,6 +261088,7 @@ Fetching messages\u2026`,
             if (batch?.running) return;
             job.state = "queued";
             job.detail = "";
+            notice.textContent = "\u5DF2\u91CD\u65B0\u6392\u961F\uFF0C\u70B9\u51FB\u201C\u5F00\u59CB / \u7EE7\u7EED\u201D\u6267\u884C\u3002";
             render4();
           });
           row2.append(retry);
@@ -261037,19 +261107,22 @@ Fetching messages\u2026`,
         }
         list.append(row2);
       }
-      status.textContent = `${batch?.running ? batch.paused ? "\u672C\u7BC7\u7ED3\u675F\u540E\u6682\u505C\u3002" : "\u961F\u5217\u6B63\u5728\u6267\u884C\u3002" : batch?.paused ? "\u961F\u5217\u5DF2\u6682\u505C\u3002" : jobs.length && !jobs.some((j2) => j2.state === "queued") ? "\u672C\u8F6E\u961F\u5217\u5DF2\u7ED3\u675F\u3002" : "\u961F\u5217\u5C31\u7EEA\u3002"}\u5B8C\u6210 ${jobs.filter((j2) => j2.state === "completed").length}/${jobs.length}\uFF1B\u5931\u8D25\u6216\u672A\u5B8C\u6210 ${jobs.filter((j2) => ["failed", "blocked"].includes(j2.state)).length}\uFF1B\u7B49\u5F85 ${jobs.filter((j2) => j2.state === "queued").length}\u3002\u7ED3\u679C\u548C\u9519\u8BEF\u53EF\u901A\u8FC7\u201C\u6253\u5F00\u8BBA\u6587\u4F1A\u8BDD\u201D\u8BBF\u95EE\uFF1B\u5931\u8D25\u9879\u53EF\u91CD\u65B0\u6392\u961F\u3002`;
-      close2.disabled = Boolean(batch?.running);
+      status.textContent = loadingQueue ? "\u6B63\u5728\u8BFB\u53D6\u961F\u5217\u2026" : loadError ? "\u961F\u5217\u4E0D\u53EF\u7528" : describePaperBatch(jobs, batch);
+      close2.disabled = loadingQueue || starting || Boolean(batch?.running);
+      addSelected.disabled = Boolean(loadError);
+      prompt.disabled = presets.disabled = loadingQueue || Boolean(loadError || submittedPrompt);
       start.disabled = loadingQueue || Boolean(loadError) || starting || Boolean(batch?.running) || !jobs.some((job) => job.state === "queued");
       resetQueue.disabled = loadingQueue || Boolean(loadError) || starting || Boolean(batch?.running) || jobs.some(
         (job) => ["queued", "running", "interrupted"].includes(job.state)
       );
       pause.disabled = !batch?.running || batch.paused;
       stop.disabled = !batch?.running && !jobs.some((job) => job.state === "queued");
-      modelSelect.disabled = reasoningSelect.disabled = Boolean(batch?.running);
+      modelSelect.disabled = reasoningSelect.disabled = loadingQueue || Boolean(loadError || batch?.running);
       reloadModels.disabled = loadingQueue || catalogLoading || Boolean(batch?.running);
       persistChanged();
     };
     panel.addPapers = (items) => {
+      if (loadError) return;
       const normalized2 = normalizeBatchPapers(items), known = new Set(jobs.map((job) => job.libraryID + ":" + job.id));
       let added = 0;
       for (const paper of normalized2) {
@@ -261066,7 +261139,7 @@ Fetching messages\u2026`,
       }
       if (batch?.stopped && !batch.running && added)
         batch = createSequentialPaperBatch(jobs, execute2, render4, checkpoint);
-      notice.textContent = normalized2.length ? "\u65B0\u589E " + added + " \u7BC7\uFF1B\u8DF3\u8FC7 " + (normalized2.length - added) + " \u7BC7\u91CD\u590D\u6587\u732E\u3002\u961F\u5217\u5171 " + jobs.length + " \u7BC7\u3002" + (batch?.running ? "\u65B0\u589E\u8BBA\u6587\u5C06\u6309\u987A\u5E8F\u63A5\u7740\u5904\u7406\u3002" : "\u70B9\u51FB\u201C\u5F00\u59CB / \u7EE7\u7EED\u201D\u5904\u7406\u5F85\u6267\u884C\u8BBA\u6587\u3002") + (submittedPrompt ? "\u6CBF\u7528\u672C\u961F\u5217\u5DF2\u786E\u8BA4\u7684\u63D0\u793A\u8BCD\uFF1B\u6A21\u578B\u6309\u5F00\u59CB\u65F6\u7684\u9009\u9879\u6267\u884C\u3002" : "") : "\u6CA1\u6709\u53EF\u6DFB\u52A0\u7684\u8BBA\u6587\u3002\u8BF7\u5728 Zotero \u6587\u732E\u5217\u8868\u9009\u4E2D\u6761\u76EE\uFF0C\u6216\u4ECE\u8BBA\u6587\u5BF9\u8BDD\u70B9\u51FB\u201C\u52A0\u5165\u6279\u91CF\u961F\u5217\u201D\u3002";
+      notice.textContent = normalized2.length ? "\u65B0\u589E " + added + " \u7BC7\uFF1B\u8DF3\u8FC7 " + (normalized2.length - added) + " \u7BC7\u91CD\u590D\u6587\u732E\u3002\u961F\u5217\u5171 " + jobs.length + " \u7BC7\u3002" + (submittedPrompt ? "\u63D0\u793A\u8BCD\u5DF2\u9501\u5B9A\uFF0C\u6362\u63D0\u793A\u8BCD\u8BF7\u65B0\u5EFA\u961F\u5217\u3002" : "") : "\u6CA1\u6709\u53EF\u6DFB\u52A0\u7684\u8BBA\u6587\u3002\u8BF7\u5728 Zotero \u6587\u732E\u5217\u8868\u9009\u4E2D\u6761\u76EE\uFF0C\u6216\u4ECE\u8BBA\u6587\u5BF9\u8BDD\u70B9\u51FB\u201C\u52A0\u5165\u6279\u91CF\u961F\u5217\u201D\u3002";
       render4();
     };
     addSelected.addEventListener(
@@ -261099,12 +261172,17 @@ Fetching messages\u2026`,
       const summary = await createCodexPaperConversation(job.libraryID, job.id);
       if (!summary) throw new Error("\u65E0\u6CD5\u521B\u5EFA\u8BBA\u6587\u4F1A\u8BDD");
       job.conversationKey = summary.conversationKey;
-      await checkpoint();
+      try {
+        await checkpoint();
+      } catch (error) {
+        batch?.pause();
+        throw new Error("\u65E0\u6CD5\u4FDD\u5B58\u4F1A\u8BDD\u6807\u8BC6\uFF0C\u961F\u5217\u5DF2\u6682\u505C\uFF1A" + String(error));
+      }
       if (currentCancelled)
         return { status: "cancelled", detail: "\u5728\u51C6\u5907\u671F\u95F4\u505C\u6B62" };
       await touchCodexConversationTitle(
         summary.conversationKey,
-        "\u6279\u91CF \xB7 " + (shortcuts.find((s) => s.id === presets.value)?.label || submittedPrompt)
+        "\u6279\u91CF \xB7 " + (matchBatchPrompt(shortcuts, submittedPrompt, presets.value)?.label || submittedPrompt.slice(0, 60))
       );
       const item = createCodexPaperPortalItem(paper, summary.conversationKey);
       await ensureConversationLoaded(item);
@@ -261136,7 +261214,8 @@ Fetching messages\u2026`,
       bindStandalonePanelHost(worker, item);
       const statusObserver = new win.MutationObserver(() => {
         job.detail = workerStatus.textContent || "\u7B49\u5F85\u6A21\u578B\u54CD\u5E94\u2026";
-        render4();
+        const label = jobLabels.get(job);
+        if (label) label.textContent = jobLabel(job);
       });
       statusObserver.observe(workerStatus, {
         childList: true,
@@ -261222,6 +261301,8 @@ Fetching messages\u2026`,
           batch = createSequentialPaperBatch(jobs, execute2, render4, checkpoint);
         notice.textContent = "\u5DF2\u5F00\u59CB\uFF1A" + selectedModel + " / " + selectedEffort + "\u3002\u6B63\u5728\u51C6\u5907\u7B2C\u4E00\u7BC7\u5F85\u6267\u884C\u8BBA\u6587\u3002";
         await batch.run();
+        if (!storageError)
+          notice.textContent = batch.stopped ? "\u5DF2\u505C\u6B62\u3002\u53EF\u5C06\u505C\u6B62\u9879\u91CD\u65B0\u6392\u961F\u3002" : jobs.some((j2) => j2.state === "queued") ? "\u5DF2\u6682\u505C\u3002\u70B9\u51FB\u201C\u5F00\u59CB / \u7EE7\u7EED\u201D\u5904\u7406\u7B49\u5F85\u9879\u3002" : "\u672C\u8F6E\u5DF2\u7ED3\u675F\u3002\u53EF\u6253\u5F00\u8BBA\u6587\u4F1A\u8BDD\u67E5\u770B\u7ED3\u679C\uFF0C\u6216\u5C06\u5931\u8D25\u9879\u91CD\u65B0\u6392\u961F\u3002";
       } catch (error) {
         notice.textContent = "\u542F\u52A8\u6216\u6267\u884C\u5931\u8D25\uFF1A" + String(error?.message || error);
       } finally {
@@ -261248,7 +261329,7 @@ Fetching messages\u2026`,
         batch = createSequentialPaperBatch(jobs, execute2, render4, checkpoint);
       batch.stop();
       if (currentKey) getAbortController2(currentKey)?.abort();
-      notice.textContent = "\u5DF2\u8BF7\u6C42\u505C\u6B62\u5F53\u524D\u53CA\u540E\u7EED\u8BBA\u6587\uFF1B\u5DF2\u6709\u4F1A\u8BDD\u4FDD\u7559\uFF0C\u53EF\u5C06\u505C\u6B62\u9879\u91CD\u65B0\u6392\u961F\u3002";
+      notice.textContent = batch.running ? "\u6B63\u5728\u505C\u6B62\uFF0C\u5DF2\u6709\u4F1A\u8BDD\u5C06\u4FDD\u7559\u3002" : "\u5DF2\u505C\u6B62\u3002\u53EF\u5C06\u505C\u6B62\u9879\u91CD\u65B0\u6392\u961F\u3002";
     });
     close2.addEventListener("click", async () => {
       if (!batch?.running && !starting && !loadingQueue) {
@@ -261357,6 +261438,7 @@ Fetching messages\u2026`,
       worker
     );
     doc.documentElement.append(panel);
+    render4();
     win.focus();
     const incomingPapers = [...papers];
     const addPapersNow = panel.addPapers;
@@ -261369,6 +261451,7 @@ Fetching messages\u2026`,
         store2 = createZoteroPaperBatchStore();
         const saved = await store2.load();
         if (saved) {
+          initialChoices = false;
           jobs.push(...saved.jobs);
           prompt.value = saved.prompt;
           submittedPrompt = saved.jobs.some((job) => job.conversationKey) ? saved.prompt : void 0;
@@ -261377,12 +261460,14 @@ Fetching messages\u2026`,
           if (submittedPrompt) prompt.disabled = presets.disabled = true;
           batch = createSequentialPaperBatch(jobs, execute2, render4, checkpoint);
           batch.pause();
-          notice.textContent = "\u5DF2\u6062\u590D\u961F\u5217\uFF0C\u5F53\u524D\u6682\u505C\u3002\u4E2D\u65AD\u9879\u8BF7\u5148\u68C0\u67E5\u4F1A\u8BDD\u518D\u51B3\u5B9A\u662F\u5426\u91CD\u65B0\u6392\u961F\u3002";
+          notice.textContent = "\u5DF2\u6062\u590D\u961F\u5217\uFF0C\u672A\u81EA\u52A8\u6267\u884C\u3002";
         }
         loadingQueue = false;
         if (incomingPapers.length) addPapersNow(incomingPapers);
         rebuildModels();
         render4();
+        void refreshPrompts();
+        void refreshModels();
       } catch (error) {
         loadingQueue = false;
         loadError = String(error?.message || error);
@@ -261424,8 +261509,6 @@ Fetching messages\u2026`,
       paperBatchDialog = null;
     };
     rebuildModels();
-    void refreshModels();
-    void refreshPrompts();
   }
   async function shutdownSequentialPaperBatch() {
     await paperBatchDialog?.shutdown();

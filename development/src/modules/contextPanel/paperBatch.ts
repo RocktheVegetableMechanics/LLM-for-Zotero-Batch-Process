@@ -1,6 +1,8 @@
 import {
   createSequentialPaperBatch,
   createZoteroPaperBatchStore,
+  describePaperBatch,
+  matchBatchPrompt,
   type PaperBatchJob,
   type PaperBatchOutcome,
 } from "./paperBatchRuntime";
@@ -142,26 +144,34 @@ export function openSequentialPaperBatch(
     "margin:0 0 8px;cursor:move;touch-action:none;font-size:18px;user-select:none";
   const help = make(
     "p",
-    "1. 添加论文 → 2. 选择模型、推理力度和提示词 → 3. 开始处理。单篇失败会保留错误并继续下一篇，不自动重试。可随时追加论文；右下角拖动缩放。暂停后更改模型将用于下一篇。",
+    "可随时追加文献，单篇失败后继续下一篇。暂停后可更换模型。拖动右下角缩放。",
   );
+  help.style.margin = "4px 0 8px";
   const addSelected = make("button", "添加文库选中项");
   const dropZone = make(
     "div",
-    "把 Zotero 文献条目拖到这里，或在文献列表中多选后点击“添加文库选中项”。本地 PDF 请先导入 Zotero。",
+    "拖入 Zotero 条目，或在文库多选后点“添加文库选中项”。本地 PDF 请先导入。",
   );
   dropZone.style.cssText =
-    "border:1px dashed #7a8ba0;border-radius:8px;padding:12px;margin:8px 0;background:#7187a010";
+    "border:1px dashed #7a8ba0;border-radius:8px;padding:8px;margin:6px 0;background:#7187a010";
   const notice = make("p");
+  notice.style.cssText = "margin:6px 0;overflow-wrap:anywhere";
   notice.setAttribute("role", "status");
   notice.setAttribute("aria-live", "polite");
   const presets = make("select");
-  presets.append(make("option", "选择已保存的提示词，或在下方输入正文"));
+  const placeholder = make("option", "选择提示词模板，或在下方输入正文");
+  placeholder.value = "";
+  placeholder.disabled = true;
+  presets.append(placeholder);
+  presets.style.maxWidth = "100%";
   let shortcuts: Awaited<ReturnType<typeof loadConfiguredShortcutChoices>> = [],
     refreshGeneration = 0,
     refreshScheduled = false;
   const prompt = make("textarea");
-  prompt.rows = 7;
-  prompt.style.cssText = "display:block;width:98%;margin:10px 0";
+  prompt.rows = 4;
+  prompt.style.cssText =
+    "display:block;width:100%;box-sizing:border-box;resize:vertical;margin:6px 0";
+  prompt.setAttribute("aria-label", "批量提示词正文");
   presets.setAttribute("aria-label", "提示词模板");
   const settings = make("div");
   const modelSelect = make("select"),
@@ -255,6 +265,13 @@ export function openSequentialPaperBatch(
     void refreshModels();
   });
   let initialChoices = true;
+  const syncPreset = () => {
+    const match = matchBatchPrompt(shortcuts, prompt.value, presets.value);
+    placeholder.textContent = prompt.value.trim()
+      ? "自定义提示词"
+      : "选择提示词模板，或在下方输入正文";
+    presets.value = match?.id || "";
+  };
   const refreshPrompts = async () => {
     const generation = ++refreshGeneration;
     try {
@@ -262,10 +279,9 @@ export function openSequentialPaperBatch(
       if (!panel.isConnected || generation !== refreshGeneration) return;
       const selectedId = presets.value;
       const previous = shortcuts.find((s) => s.id === selectedId);
-      const untouched = Boolean(previous && prompt.value === previous.prompt);
+      const untouched =
+        previous && matchBatchPrompt([previous], prompt.value, selectedId);
       shortcuts = choices;
-      const placeholder = make("option", "选择提示词模板，或在下方输入正文");
-      placeholder.value = "";
       presets.replaceChildren(placeholder);
       for (const shortcut of choices) {
         const option = make("option", shortcut.label);
@@ -286,13 +302,15 @@ export function openSequentialPaperBatch(
         }
       }
       initialChoices = false;
+      syncPreset();
+      persistChanged();
     } catch (error) {
       if (panel.isConnected)
         notice.textContent = "提示词列表加载失败，请重新打开队列。";
     }
   };
   const schedulePromptRefresh = () => {
-    if (refreshScheduled) return;
+    if (loadingQueue || refreshScheduled) return;
     refreshScheduled = true;
     void Promise.resolve().then(() => {
       refreshScheduled = false;
@@ -314,6 +332,10 @@ export function openSequentialPaperBatch(
       persistChanged();
     }
   });
+  prompt.addEventListener("input", () => {
+    initialChoices = false;
+    syncPreset();
+  });
   prompt.addEventListener("change", () => persistChanged());
   const start = make("button", "开始 / 继续"),
     pause = make("button", "本篇完成后暂停"),
@@ -328,6 +350,7 @@ export function openSequentialPaperBatch(
   status.setAttribute("aria-live", "polite");
   worker.hidden = true;
   const jobs: PaperBatchJob[] = [];
+  const jobLabels = new Map<PaperBatchJob, HTMLElement>();
   let batch: ReturnType<typeof createSequentialPaperBatch> | undefined,
     currentKey: number | null,
     submittedPrompt: string | undefined,
@@ -371,21 +394,21 @@ export function openSequentialPaperBatch(
     cancelled: "已停止",
     interrupted: "中断待确认",
   };
+  const jobLabel = (job: PaperBatchJob) =>
+    labels[job.state] +
+    " — " +
+    job.title +
+    (job.detail ? "：" + job.detail : "") +
+    (job.model ? " [" + job.model + " / " + job.effort + "]" : "");
   const render = () => {
     list.replaceChildren();
+    jobLabels.clear();
     for (const job of jobs) {
       const row = make("li");
       row.style.cssText = "margin:8px 0;overflow-wrap:anywhere";
-      row.append(
-        make(
-          "span",
-          (labels[job.state] || job.state) +
-            " — " +
-            job.title +
-            (job.detail ? "：" + job.detail : "") +
-            (job.model ? " [" + job.model + " / " + job.effort + "]" : ""),
-        ),
-      );
+      const label = make("span", jobLabel(job));
+      jobLabels.set(job, label);
+      row.append(label);
       if (job.state === "queued") {
         const remove = make("button", "移出队列");
         remove.addEventListener("click", () => {
@@ -405,6 +428,7 @@ export function openSequentialPaperBatch(
           if (batch?.running) return;
           job.state = "queued";
           job.detail = "";
+          notice.textContent = "已重新排队，点击“开始 / 继续”执行。";
           render();
         });
         row.append(retry);
@@ -423,8 +447,15 @@ export function openSequentialPaperBatch(
       }
       list.append(row);
     }
-    status.textContent = `${batch?.running ? (batch.paused ? "本篇结束后暂停。" : "队列正在执行。") : batch?.paused ? "队列已暂停。" : jobs.length && !jobs.some((j) => j.state === "queued") ? "本轮队列已结束。" : "队列就绪。"}完成 ${jobs.filter((j) => j.state === "completed").length}/${jobs.length}；失败或未完成 ${jobs.filter((j) => ["failed", "blocked"].includes(j.state)).length}；等待 ${jobs.filter((j) => j.state === "queued").length}。结果和错误可通过“打开论文会话”访问；失败项可重新排队。`;
-    close.disabled = Boolean(batch?.running);
+    status.textContent = loadingQueue
+      ? "正在读取队列…"
+      : loadError
+        ? "队列不可用"
+        : describePaperBatch(jobs, batch);
+    close.disabled = loadingQueue || starting || Boolean(batch?.running);
+    addSelected.disabled = Boolean(loadError);
+    prompt.disabled = presets.disabled =
+      loadingQueue || Boolean(loadError || submittedPrompt);
     start.disabled =
       loadingQueue ||
       Boolean(loadError) ||
@@ -442,12 +473,14 @@ export function openSequentialPaperBatch(
     pause.disabled = !batch?.running || batch.paused;
     stop.disabled =
       !batch?.running && !jobs.some((job) => job.state === "queued");
-    modelSelect.disabled = reasoningSelect.disabled = Boolean(batch?.running);
+    modelSelect.disabled = reasoningSelect.disabled =
+      loadingQueue || Boolean(loadError || batch?.running);
     reloadModels.disabled =
       loadingQueue || catalogLoading || Boolean(batch?.running);
     persistChanged();
   };
   panel.addPapers = (items) => {
+    if (loadError) return;
     const normalized = normalizeBatchPapers(items),
       known = new Set(jobs.map((job) => job.libraryID + ":" + job.id));
     let added = 0;
@@ -473,12 +506,7 @@ export function openSequentialPaperBatch(
         " 篇重复文献。队列共 " +
         jobs.length +
         " 篇。" +
-        (batch?.running
-          ? "新增论文将按顺序接着处理。"
-          : "点击“开始 / 继续”处理待执行论文。") +
-        (submittedPrompt
-          ? "沿用本队列已确认的提示词；模型按开始时的选项执行。"
-          : "")
+        (submittedPrompt ? "提示词已锁定，换提示词请新建队列。" : "")
       : "没有可添加的论文。请在 Zotero 文献列表选中条目，或从论文对话点击“加入批量队列”。";
     render();
   };
@@ -519,14 +547,19 @@ export function openSequentialPaperBatch(
     const summary = await createCodexPaperConversation(job.libraryID, job.id);
     if (!summary) throw new Error("无法创建论文会话");
     job.conversationKey = summary.conversationKey;
-    await checkpoint();
+    try {
+      await checkpoint();
+    } catch (error) {
+      batch?.pause();
+      throw new Error("无法保存会话标识，队列已暂停：" + String(error));
+    }
     if (currentCancelled)
       return { status: "cancelled", detail: "在准备期间停止" };
     await touchCodexConversationTitle(
       summary.conversationKey,
       "批量 · " +
-        (shortcuts.find((s) => s.id === presets.value)?.label ||
-          submittedPrompt),
+        (matchBatchPrompt(shortcuts, submittedPrompt!, presets.value)?.label ||
+          submittedPrompt!.slice(0, 60)),
     );
     const item = createCodexPaperPortalItem(paper, summary.conversationKey);
     await ensureConversationLoaded(item);
@@ -560,7 +593,10 @@ export function openSequentialPaperBatch(
       win as unknown as Window & typeof globalThis
     ).MutationObserver(() => {
       job.detail = workerStatus.textContent || "等待模型响应…";
-      render();
+      // Transient progress is not persisted. Keep the other rows and their
+      // focused buttons intact while a long response is streaming.
+      const label = jobLabels.get(job);
+      if (label) label.textContent = jobLabel(job);
     });
     statusObserver.observe(workerStatus, {
       childList: true,
@@ -660,6 +696,12 @@ export function openSequentialPaperBatch(
         selectedEffort +
         "。正在准备第一篇待执行论文。";
       await batch.run();
+      if (!storageError)
+        notice.textContent = batch.stopped
+          ? "已停止。可将停止项重新排队。"
+          : jobs.some((j) => j.state === "queued")
+            ? "已暂停。点击“开始 / 继续”处理等待项。"
+            : "本轮已结束。可打开论文会话查看结果，或将失败项重新排队。";
     } catch (error) {
       notice.textContent =
         "启动或执行失败：" + String((error as Error)?.message || error);
@@ -688,8 +730,9 @@ export function openSequentialPaperBatch(
       batch = createSequentialPaperBatch(jobs, execute, render, checkpoint);
     batch.stop();
     if (currentKey) getAbortController(currentKey)?.abort();
-    notice.textContent =
-      "已请求停止当前及后续论文；已有会话保留，可将停止项重新排队。";
+    notice.textContent = batch.running
+      ? "正在停止，已有会话将保留。"
+      : "已停止。可将停止项重新排队。";
   });
   close.addEventListener("click", async () => {
     if (!batch?.running && !starting && !loadingQueue) {
@@ -811,6 +854,7 @@ export function openSequentialPaperBatch(
     worker,
   );
   doc.documentElement.append(panel);
+  render();
   win.focus();
   const incomingPapers = [...papers];
   const addPapersNow = panel.addPapers;
@@ -823,6 +867,7 @@ export function openSequentialPaperBatch(
       store = createZoteroPaperBatchStore();
       const saved = await store.load();
       if (saved) {
+        initialChoices = false;
         jobs.push(...saved.jobs);
         prompt.value = saved.prompt;
         submittedPrompt = saved.jobs.some((job) => job.conversationKey)
@@ -833,13 +878,14 @@ export function openSequentialPaperBatch(
         if (submittedPrompt) prompt.disabled = presets.disabled = true;
         batch = createSequentialPaperBatch(jobs, execute, render, checkpoint);
         batch.pause();
-        notice.textContent =
-          "已恢复队列，当前暂停。中断项请先检查会话再决定是否重新排队。";
+        notice.textContent = "已恢复队列，未自动执行。";
       }
       loadingQueue = false;
       if (incomingPapers.length) addPapersNow(incomingPapers);
       rebuildModels();
       render();
+      void refreshPrompts();
+      void refreshModels();
     } catch (error) {
       loadingQueue = false;
       loadError = String((error as Error)?.message || error);
@@ -882,8 +928,6 @@ export function openSequentialPaperBatch(
   };
 
   rebuildModels();
-  void refreshModels();
-  void refreshPrompts();
 }
 
 export async function shutdownSequentialPaperBatch() {

@@ -4,6 +4,8 @@ import {
   createPaperBatchStore,
   createSequentialPaperBatch,
   createZoteroPaperBatchStore,
+  describePaperBatch,
+  matchBatchPrompt,
   type PaperBatchJob,
   type PaperBatchSnapshot,
 } from "../src/modules/contextPanel/paperBatchRuntime";
@@ -15,6 +17,48 @@ describe("durable sequential paper batch", () => {
     itemKey: `KEY${id}`,
     title: `Paper ${id}`,
     state: "queued",
+  });
+  it("matches the restored or edited prompt by content, including Windows line endings", () => {
+    const choices = [
+      { id: "builtin", prompt: "Summary\r\nDetails" },
+      { id: "mine", prompt: "Summary\nDetails" },
+    ];
+    assert.equal(
+      matchBatchPrompt(choices, " Summary\nDetails ", "")?.id,
+      "builtin",
+    );
+    assert.equal(
+      matchBatchPrompt(choices, "Summary\nDetails", "mine")?.id,
+      "mine",
+    );
+    assert.equal(
+      matchBatchPrompt(choices, "Summary\nEdited", "mine"),
+      undefined,
+    );
+    assert.equal(matchBatchPrompt(choices, "", "mine"), undefined);
+    assert.equal(matchBatchPrompt([], "Summary\nDetails", "mine"), undefined);
+  });
+  it("reports terminal, paused and stopping states with counts for every paper", () => {
+    const batch = { running: false, paused: true, stopped: false };
+    const jobs = ["completed", "interrupted", "failed", "cancelled"].map(
+      (state, i) => ({ ...job(i + 1), state }) as PaperBatchJob,
+    );
+    const done = describePaperBatch(jobs, batch);
+    for (const label of [
+      "本轮已结束",
+      "已完成 1/4",
+      "失败或未完成 1",
+      "已停止 1",
+      "中断待确认 1",
+    ])
+      assert.ok(done.includes(label));
+    jobs.push(job(5));
+    assert.match(describePaperBatch(jobs, batch), /已暂停.*等待 1/);
+    jobs[4].state = "running";
+    batch.running = true;
+    assert.match(describePaperBatch(jobs, batch), /本篇结束后暂停.*处理中 1/);
+    batch.stopped = true;
+    assert.match(describePaperBatch(jobs, batch), /正在停止/);
   });
   it("retries a failed save and coalesces concurrent saves", async () => {
     let calls = 0,

@@ -355,6 +355,7 @@ import { resolveSelectedTextAnchors } from "./selectedTextAnchors";
 import { canEditUserPromptTurn } from "./editability";
 import {
   renderAgentTrace,
+  reconcileCodexAnswerEcho,
   disposeAgentTrace,
   renderPendingActionCard,
 } from "./agentTrace/render";
@@ -10510,6 +10511,7 @@ function updateMountedAssistantViews(
       }
     }
     if (view.answer) view.answer.hidden = interleaved;
+    if (!message.streaming) reconcileCodexAnswerEcho(view.trace, view.answer);
   }
   if (hasAgentTrace) syncFloatingPlanProgress(box, getConversationKey(item));
   scheduleChatScrollReconciliation(getConversationKey(item), box);
@@ -11655,6 +11657,7 @@ export function refreshChat(
           }
         decorateWebSourceIndicators(answerHost, doc, webSourceAnchors);
       }
+      if (!msg.streaming) reconcileCodexAnswerEcho(agentTraceEl, answerHost);
 
       const bubbleHeaderNodes: HTMLElement[] = [];
 

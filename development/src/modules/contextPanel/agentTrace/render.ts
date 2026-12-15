@@ -176,6 +176,7 @@ type AgentTraceDisplayItem =
       tone: "neutral" | "success" | "warning";
       text: string;
       markdown?: boolean;
+      finalAnswerEcho?: boolean;
     }
   | {
       type: "action";
@@ -4242,14 +4243,45 @@ function appendInterleavedInlineText(
   items.push({ type: "inline_text", text });
 }
 
-function getFinalTraceText(events: AgentRunEventRecord[]): string {
+function getFinalTraceEvent(events: AgentRunEventRecord[]) {
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const entry = events[index];
     if (entry?.payload.type === "final") {
-      return sanitizeText(entry.payload.text || "").trim();
+      return { entry, text: sanitizeText(entry.payload.text || "").trim() };
     }
   }
-  return "";
+}
+
+// A Codex agentMessage may be both live progress and the final answer. Only
+// mark the terminal message from this run. Keep the original trace for recovery.
+function findCodexAnswerEcho(
+  events: AgentRunEventRecord[],
+  final: ReturnType<typeof getFinalTraceEvent>,
+  message?: Message | null,
+) {
+  if (
+    !final?.text ||
+    !message?.text ||
+    message.streaming ||
+    message.interrupted ||
+    (message.completionStatus && message.completionStatus !== "complete") ||
+    (message.agentRunId && message.agentRunId !== final.entry.runId)
+  )
+    return;
+  const normalize = (text: string) => text.replace(/\r\n?/g, "\n").trim();
+  const answer = normalize(final.text);
+  if (normalize(message.text) !== answer) return;
+  for (let i = events.lastIndexOf(final.entry) - 1; i >= 0; i--) {
+    const event = events[i];
+    const payload = event.payload;
+    if (
+      event.runId !== final.entry.runId ||
+      payload.type !== "codex_progress" ||
+      payload.itemId === "codex-plan-checklist"
+    )
+      continue;
+    return normalize(payload.text) === answer ? event : undefined;
+  }
 }
 
 function shouldSuppressInlineFinalAnswer(
@@ -5338,6 +5370,8 @@ function buildAgentTraceDisplayItemsCanonical(
   });
 
   const stageGrouper = createTraceStageGrouper(items);
+  const final = getFinalTraceEvent(compactedEvents);
+  const echo = findCodexAnswerEcho(compactedEvents, final, assistantMessage);
   for (let index = 0; index < compactedEvents.length; index += 1) {
     const entry = compactedEvents[index];
     if (entry.payload.type === "agent_stage") {
@@ -5349,6 +5383,10 @@ function buildAgentTraceDisplayItemsCanonical(
       appendCodexAgentTraceEvent(adapterContext, entry) ||
       appendLegacyAgentTraceEvent(adapterContext, entry) ||
       appendSharedAgentTraceEvent(adapterContext, entry);
+    if (entry === echo) {
+      const item = items[itemCountBeforeEvent];
+      if (item?.type === "message") item.finalAnswerEcho = true;
+    }
     if (
       handled &&
       !NON_INTERLEAVING_TRACE_EVENT_TYPES.has(entry.payload.type) &&
@@ -5374,7 +5412,7 @@ function buildAgentTraceDisplayItemsCanonical(
   );
   if (actionSummary) items.push({ type: "card_list", cards: [actionSummary] });
 
-  const finalText = getFinalTraceText(compactedEvents);
+  const finalText = final?.text || "";
   const isInterleaved = items.some(
     (item) =>
       item.type === "inline_text" &&
@@ -6358,6 +6396,17 @@ type TraceView = {
 };
 const traceViews = new WeakMap<HTMLElement, TraceView>();
 
+// Trace-only surfaces and turns with a missing/empty body need the fallback.
+// Reconciliation can place the original node again on a later refresh.
+export function reconcileCodexAnswerEcho(
+  trace: HTMLElement | null | undefined,
+  answer: HTMLElement | undefined,
+) {
+  if (!trace || !answer || answer.hidden) return;
+  const echo = trace.querySelector(".llm-agent-final-answer-echo");
+  if (echo && answer.textContent?.trim()) echo.remove();
+}
+
 export function disposeAgentTrace(root: HTMLElement): void {
   const view = traceViews.get(root);
   if (!view) return;
@@ -6615,6 +6664,8 @@ export function renderAgentTrace({
       if (itemEntry.type === "message") {
         const messageEl = doc.createElement("div");
         messageEl.className = `llm-agent-process-message llm-agent-process-message-${itemEntry.tone}`;
+        if (itemEntry.finalAnswerEcho)
+          messageEl.classList.add("llm-agent-final-answer-echo");
         if (itemEntry.markdown) {
           messageEl.classList.add("llm-agent-process-message-markdown");
           const markdownText = buildAgentTraceMarkdownForRender(

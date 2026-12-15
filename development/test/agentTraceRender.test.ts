@@ -19,6 +19,7 @@ import {
   disposeAgentTrace,
   getPendingActionButtonLayout,
   renderAgentTrace,
+  reconcileCodexAnswerEcho,
   renderAgentTraceDetailsBodyForTests,
   renderPendingActionCard,
   selectToolResultTraceCards,
@@ -2648,6 +2649,19 @@ describe("agentTrace render", function () {
         suppressFinalAnswer = true;
       },
     }) as unknown as FakeElement;
+    const answer = fakeDocument.createElement("div");
+    const trace = completedTrace as unknown as HTMLElement;
+    reconcileCodexAnswerEcho(trace, undefined);
+    reconcileCodexAnswerEcho(trace, answer);
+    answer.textContent = message.text;
+    answer.hidden = true;
+    reconcileCodexAnswerEcho(trace, answer);
+    assert.lengthOf(
+      completedTrace.findAllByClass("llm-agent-final-answer-echo"),
+      1,
+    );
+    answer.hidden = false;
+    reconcileCodexAnswerEcho(trace, answer);
     const completedDetails = completedTrace.findByClass(
       "llm-agent-activity-details",
     ) as
@@ -2667,17 +2681,116 @@ describe("agentTrace render", function () {
           (text) =>
             text.includes("simple-paper-QA") || text.includes("final answer"),
         ),
-      [
-        "<p>I’m using the simple-paper-QA skill.</p>",
-        "<p>This is the final answer.</p>",
-      ],
-      "collapsing the container must not dismiss its trace",
+      ["<p>I’m using the simple-paper-QA skill.</p>"],
+      "the completed activity retains commentary but the answer belongs to the bubble",
     );
+    assert.isNotNull(completedDetails?.findByClass("llm-agent-process-action"));
     assert.isFalse(suppressFinalAnswer);
     assert.isNotNull(
       completedTrace.findByClass("llm-agent-output-divider"),
       "the canonical final answer is rendered below the completed trace",
     );
+  });
+
+  it("shows one answer per Codex turn on replay, preserving the event log and copy content", function () {
+    const text = "队列按钮测试完成\n\n$x^2$ [1]\n\n$x^2$ [1]";
+    for (const timestamp of [10, 20]) {
+      const message = {
+        role: "assistant" as const,
+        text,
+        timestamp,
+        runMode: "agent" as const,
+        modelProviderLabel: "Codex",
+        streaming: false,
+        pendingAgentTraceEvents: [] as AgentRunEventRecord[],
+      };
+      const controller = createCodexNativeActivityTraceControllerForTests(
+        message,
+        () => {},
+      );
+      controller.noteAgentMessageCompleted({
+        id: "progress",
+        type: "agentMessage",
+        details: "正在检查引文",
+      });
+      controller.appendAgentMessageDelta({
+        itemId: "answer",
+        delta: text.slice(0, 5),
+      });
+      controller.appendAgentMessageDelta({
+        itemId: "answer",
+        delta: text.slice(5),
+      });
+      controller.finish(text);
+      controller.finish(text);
+      const saved = JSON.stringify(message.pendingAgentTraceEvents);
+      const events: AgentRunEventRecord[] = JSON.parse(saved);
+      const { items, inlineTextReplacesAssistantText } =
+        buildAgentTraceDisplayItems(events, null, message);
+      assert.isFalse(inlineTextReplacesAssistantText);
+      assert.deepEqual(
+        items.flatMap((i) =>
+          i.type === "message" && i.markdown && !i.finalAnswerEcho
+            ? [i.text]
+            : [],
+        ),
+        ["正在检查引文"],
+      );
+      assert.equal(
+        traceRowTexts(items).filter((row) => row === "Response ready").length,
+        1,
+      );
+      assert.equal(JSON.stringify(events), saved);
+      assert.equal(
+        resolveAssistantResponseMenuContent(message)?.contentText,
+        text,
+      );
+      controller.dispose();
+    }
+  });
+
+  it("keeps unique progress, checklists, and the only surviving text of interrupted or partial turns", function () {
+    const text = "A\n\nB";
+    const progress = (itemId: string, body = text): AgentRunEventRecord => ({
+      runId: "r",
+      seq: 1,
+      createdAt: 1,
+      eventType: "codex_progress",
+      payload: { type: "codex_progress", itemId, text: body },
+    });
+    const final: AgentRunEventRecord = {
+      runId: "r",
+      seq: 3,
+      createdAt: 3,
+      eventType: "final",
+      payload: { type: "final", text },
+    };
+    const shown = (
+      events: AgentRunEventRecord[],
+      body = text,
+      interrupted = false,
+    ) =>
+      buildAgentTraceDisplayItems(events, null, {
+        role: "assistant",
+        text: body,
+        timestamp: 1,
+        modelProviderLabel: "Codex",
+        interrupted,
+      }).items.flatMap((i) =>
+        i.type === "message" && i.markdown && !i.finalAnswerEcho
+          ? [i.text]
+          : [],
+      );
+    const answer = progress("answer");
+    assert.deepEqual(shown([answer]), [text]);
+    assert.deepEqual(shown([answer, final], ""), [text]);
+    assert.deepEqual(shown([answer, final], "Different"), [text]);
+    assert.deepEqual(shown([answer, final], text, true), [text]);
+    assert.deepEqual(shown([{ ...answer, runId: "previous" }, final]), [text]);
+    assert.deepEqual(shown([progress("codex-plan-checklist"), final]), [text]);
+    assert.deepEqual(shown([progress("progress", "A B"), final]), ["A B"]);
+    assert.deepEqual(shown([progress("prior"), answer, final, final]), [text]);
+    assert.deepEqual(shown([progress("answer", " A\r\n\r\nB\n"), final]), []);
   });
 
   it("keeps native proposal and user-message items out of generic activity text", function () {

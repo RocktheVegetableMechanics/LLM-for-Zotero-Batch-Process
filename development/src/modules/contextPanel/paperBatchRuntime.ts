@@ -28,6 +28,53 @@ export interface PaperBatchOutcome {
   status: "completed" | "failed" | "blocked" | "cancelled";
   detail?: string;
 }
+export function matchBatchPrompt<T extends { id: string; prompt: string }>(
+  choices: readonly T[],
+  text: string,
+  selectedId: string,
+): T | undefined {
+  const normalize = (s: string) => s.replace(/\r\n?/g, "\n").trim();
+  const current = normalize(text);
+  if (!current) return;
+  const selected = choices.find((s) => s.id === selectedId);
+  return selected && normalize(selected.prompt) === current
+    ? selected
+    : choices.find((s) => normalize(s.prompt) === current);
+}
+
+export function describePaperBatch(
+  jobs: readonly PaperBatchJob[],
+  batch?: { running: boolean; paused: boolean; stopped: boolean },
+) {
+  const count = (...states: PaperBatchStatus[]) =>
+    jobs.filter((j) => states.includes(j.state)).length;
+  const queued = count("queued");
+  const phase = batch?.running
+    ? batch.stopped
+      ? "正在停止"
+      : batch.paused
+        ? "本篇结束后暂停"
+        : "正在执行"
+    : jobs.length && !queued
+      ? "本轮已结束"
+      : queued && batch?.paused && !batch.stopped
+        ? "已暂停"
+        : "队列就绪";
+  const summary = [
+    phase,
+    `已完成 ${count("completed")}/${jobs.length}`,
+    `等待 ${queued}`,
+  ];
+  for (const [label, n] of [
+    ["处理中", count("running")],
+    ["失败或未完成", count("failed", "blocked")],
+    ["已停止", count("cancelled")],
+    ["中断待确认", count("interrupted")],
+  ])
+    if (n) summary.push(`${label} ${n}`);
+  return summary.join(" · ");
+}
+
 export function createRetryablePersistence<T extends unknown[]>(
   save: (...args: T) => Promise<unknown>,
 ) {
